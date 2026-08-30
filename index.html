@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>neonpoint</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <canvas id="neon-canvas"></canvas>
+
+  <div id="webcam-preview-box">
+    <video id="webcam-preview" autoplay muted playsinline></video>
+  </div>
+
+  <div id="status-bar">
+    <span id="brand">neonpoint</span>
+    <span class="status-pill" id="webcam-status">webcam: idle</span>
+    <span class="status-pill" id="hand-status">hand: idle</span>
+  </div>
+
+  <div id="gesture-panel">
+    <div class="gesture-row" id="gesture-right">Right: —</div>
+    <div class="gesture-row" id="gesture-left">Left: —</div>
+  </div>
+
+  <script src="script.js" type="module"></script>
+</body>
+</html>
