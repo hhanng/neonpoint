@@ -105,8 +105,9 @@ html, body {
   border: 1px solid var(--border);
   background: var(--panel);
   backdrop-filter: blur(6px);
-  font-size: 0.75rem;
+  font-size: 0.7rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  max-width: min(90vw, 30rem);
 }
 
 .gesture-row {

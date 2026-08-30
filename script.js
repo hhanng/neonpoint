@@ -199,8 +199,10 @@ const GestureDetector = {
     return { x: x / PALM_CENTER_LANDMARKS.length, y: y / PALM_CENTER_LANDMARKS.length };
   },
 
-  // Returns { thumb, index, middle, ring, pinky }, each "extended",
-  // "curled", or "neutral" (ambiguous, between the two thresholds).
+  // Returns { thumb, index, middle, ring, pinky }, each { ratio, state }
+  // where state is "extended", "curled", or "neutral" (ambiguous, between
+  // the two thresholds). The raw ratio is kept (not just the bucketed
+  // state) so the debug panel can show real numbers for threshold tuning.
   fingerStates(landmarks) {
     const palm = this._palmCenter(landmarks);
     const states = {};
@@ -208,30 +210,40 @@ const GestureDetector = {
       const pipDist = distance(landmarks[pipIndex], palm);
       const tipDist = distance(landmarks[tipIndex], palm);
       const ratio = tipDist / pipDist;
-      if (ratio >= FINGER_EXTENDED_RATIO) states[name] = "extended";
-      else if (ratio <= FINGER_CURLED_RATIO) states[name] = "curled";
-      else states[name] = "neutral";
+      let state = "neutral";
+      if (ratio >= FINGER_EXTENDED_RATIO) state = "extended";
+      else if (ratio <= FINGER_CURLED_RATIO) state = "curled";
+      states[name] = { ratio, state };
     }
     return states;
   },
 
   // Returns "pointing" (index extended, middle/ring/pinky curled — thumb
-  // ignored), "open_palm" (all five fingers extended), or "none".
-  classify(landmarks) {
-    const f = this.fingerStates(landmarks);
-    if (f.index === "extended" && f.middle === "curled" && f.ring === "curled" && f.pinky === "curled") {
+  // ignored), "open_palm" (all five fingers extended), or "none", from
+  // already-computed finger states (see fingerStates above).
+  classifyFromStates(f) {
+    if (
+      f.index.state === "extended" &&
+      f.middle.state === "curled" &&
+      f.ring.state === "curled" &&
+      f.pinky.state === "curled"
+    ) {
       return "pointing";
     }
     if (
-      f.thumb === "extended" &&
-      f.index === "extended" &&
-      f.middle === "extended" &&
-      f.ring === "extended" &&
-      f.pinky === "extended"
+      f.thumb.state === "extended" &&
+      f.index.state === "extended" &&
+      f.middle.state === "extended" &&
+      f.ring.state === "extended" &&
+      f.pinky.state === "extended"
     ) {
       return "open_palm";
     }
     return "none";
+  },
+
+  classify(landmarks) {
+    return this.classifyFromStates(this.fingerStates(landmarks));
   },
 };
 
@@ -241,16 +253,35 @@ function formatGesture(gesture) {
   return "None";
 }
 
+const FINGER_ABBR = { thumb: "th", index: "ix", middle: "md", ring: "rg", pinky: "pk" };
+const STATE_ABBR = { extended: "E", curled: "C", neutral: "-" };
+
+// Compact one-line dump of every finger's raw ratio + bucketed state, e.g.
+// "th:1.40E ix:1.85E md:0.62C rg:0.58C pk:0.51C" — lets you read off real
+// numbers against FINGER_EXTENDED_RATIO/FINGER_CURLED_RATIO while posing,
+// instead of only seeing the final pointing/open_palm/none verdict.
+function formatFingerStates(states) {
+  return Object.entries(states)
+    .map(([name, { ratio, state }]) => `${FINGER_ABBR[name]}:${ratio.toFixed(2)}${STATE_ABBR[state]}`)
+    .join(" ");
+}
+
 // Updates the on-screen "Right: ..." / "Left: ..." debug labels from the
-// gestures already computed this frame by processRightHand/processLeftHand
-// — a side with no hand present that frame is passed as null and shown as
-// not detected rather than left stale.
-function updateGestureDebugPanel(sideGestures) {
+// { gesture, fingerStates } computed this frame by
+// processRightHand/processLeftHand — a side with no hand present that
+// frame is passed as null and shown as not detected rather than left
+// stale.
+function updateGestureDebugPanel(sideInfo) {
   for (const side of ["Right", "Left"]) {
     const el = document.getElementById(`gesture-${side.toLowerCase()}`);
-    const gesture = sideGestures[side];
-    el.textContent = gesture == null ? `${side}: not detected` : `${side}: ${formatGesture(gesture)}`;
-    el.classList.toggle("active", gesture === "pointing" || gesture === "open_palm");
+    const info = sideInfo[side];
+    if (!info) {
+      el.textContent = `${side}: not detected`;
+      el.classList.remove("active");
+      continue;
+    }
+    el.textContent = `${side}: ${formatGesture(info.gesture)} — ${formatFingerStates(info.fingerStates)}`;
+    el.classList.toggle("active", info.gesture === "pointing" || info.gesture === "open_palm");
   }
 }
 
@@ -417,15 +448,17 @@ function endCurrentStroke() {
 // While the right hand is pointing, appends the index fingertip's current
 // canvas position to the active stroke (starting a new one if needed).
 // Any other gesture — or no right hand at all — ends the current stroke,
-// so the next pointing gesture starts a fresh one. Returns the classified
-// gesture (or null if no right hand was detected) for the debug panel.
+// so the next pointing gesture starts a fresh one. Returns
+// { gesture, fingerStates } (or null if no right hand was detected) for
+// the debug panel.
 function processRightHand(hand, videoW, videoH) {
   if (!hand) {
     endCurrentStroke();
     return null;
   }
 
-  const gesture = GestureDetector.classify(hand.landmarks);
+  const fingerStates = GestureDetector.fingerStates(hand.landmarks);
+  const gesture = GestureDetector.classifyFromStates(fingerStates);
   if (gesture === "pointing") {
     const tip = mapVideoToCanvas(hand.landmarks[8].x, hand.landmarks[8].y, videoW, videoH, Canvas.width, Canvas.height);
     if (!DrawingState.currentStroke) {
@@ -436,21 +469,22 @@ function processRightHand(hand, videoW, videoH) {
   } else {
     endCurrentStroke();
   }
-  return gesture;
+  return { gesture, fingerStates };
 }
 
 // While the left hand is an open palm, translates every existing stroke by
 // the palm's frame-to-frame movement delta, dragging the whole drawing.
 // Resets the tracked previous position whenever the gesture isn't active
 // (or no left hand is detected) so the next grab starts clean instead of
-// jumping. Returns the classified gesture (or null if no left hand).
+// jumping. Returns { gesture, fingerStates } (or null if no left hand).
 function processLeftHand(hand, videoW, videoH) {
   if (!hand) {
     InteractionState.leftPalmPrev = null;
     return null;
   }
 
-  const gesture = GestureDetector.classify(hand.landmarks);
+  const fingerStates = GestureDetector.fingerStates(hand.landmarks);
+  const gesture = GestureDetector.classifyFromStates(fingerStates);
   if (gesture === "open_palm") {
     const points = hand.landmarks.map((lm) => mapVideoToCanvas(lm.x, lm.y, videoW, videoH, Canvas.width, Canvas.height));
     const palm = canvasPalmCenter(points);
@@ -461,7 +495,22 @@ function processLeftHand(hand, videoW, videoH) {
   } else {
     InteractionState.leftPalmPrev = null;
   }
-  return gesture;
+  return { gesture, fingerStates };
+}
+
+// Logs to the console only when a hand's classified gesture changes, so
+// opening the console and pointing/opening your hand shows a clean trail
+// confirming (or disproving) that "pointing" is ever actually reached —
+// without spamming a line every animation frame.
+const DebugLogState = { lastRightGesture: undefined, lastLeftGesture: undefined };
+function logGestureChange(side, info, stateKey) {
+  const gesture = info ? info.gesture : null;
+  if (gesture === DebugLogState[stateKey]) return;
+  DebugLogState[stateKey] = gesture;
+  console.log(
+    `[neonpoint] ${side} hand gesture -> ${gesture ?? "no hand detected"}`,
+    info ? formatFingerStates(info.fingerStates) : ""
+  );
 }
 
 function setStatus(elementId, label, state) {
@@ -485,8 +534,10 @@ function mainLoop(nowMs) {
   // Update the persistent drawing (new/continued trail points, or a drag
   // translation) before rendering, so the trail's newest point and this
   // frame's drag both show up in the same frame they're computed.
-  const rightGesture = processRightHand(rightHand, videoW, videoH);
-  const leftGesture = processLeftHand(leftHand, videoW, videoH);
+  const rightInfo = processRightHand(rightHand, videoW, videoH);
+  const leftInfo = processLeftHand(leftHand, videoW, videoH);
+  logGestureChange("Right", rightInfo, "lastRightGesture");
+  logGestureChange("Left", leftInfo, "lastLeftGesture");
 
   // Drawn strokes render first, the live skeleton on top, so the hand
   // itself is always visible above the drawing it's making.
@@ -495,7 +546,7 @@ function mainLoop(nowMs) {
     drawHandSkeleton(hand.landmarks, videoW, videoH);
   }
 
-  updateGestureDebugPanel({ Right: rightGesture, Left: leftGesture });
+  updateGestureDebugPanel({ Right: rightInfo, Left: leftInfo });
 
   requestAnimationFrame(mainLoop);
 }
