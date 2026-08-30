@@ -119,3 +119,65 @@ html, body {
   color: #ff5c85;
   font-weight: 600;
 }
+
+#color-picker {
+  position: fixed;
+  top: 1rem;
+  right: 1rem;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.65rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  backdrop-filter: blur(6px);
+}
+
+.color-swatch {
+  width: 1.15rem;
+  height: 1.15rem;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  background: var(--swatch-color, #fff);
+  box-shadow: 0 0 6px var(--swatch-color, #fff);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.color-swatch:hover {
+  transform: scale(1.15);
+}
+
+.color-swatch.active {
+  border-color: #fff;
+  transform: scale(1.2);
+}
+
+#color-custom {
+  width: 1.15rem;
+  height: 1.15rem;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 50%;
+  overflow: hidden;
+  cursor: pointer;
+  background: transparent;
+  transition: border-color 0.12s ease, transform 0.12s ease;
+}
+
+#color-custom.active {
+  border-color: #fff;
+  transform: scale(1.2);
+}
+
+#color-custom::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+#color-custom::-webkit-color-swatch {
+  border: none;
+  border-radius: 50%;
+}

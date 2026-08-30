@@ -21,41 +21,78 @@ const HAND_CONNECTIONS = [
   [0, 17], // closes the palm
 ];
 
-// --- Neon skeleton look ----------------------------------------------------
-// Built from three stacked strokes per hand (wide/soft -> narrow/bright)
-// blended additively, plus a bright core so overlaps don't blow out to a
-// flat white blob — like a neon tube: colored glow around a hot filament.
-const NEON_GLOW_COLOR = "#ff1258"; // saturated red/magenta glow
-const NEON_CORE_COLOR = "#fff2f6"; // near-white core "filament"
-const NEON_OUTER_WIDTH = 16;
-const NEON_OUTER_BLUR = 30;
-const NEON_OUTER_ALPHA = 0.3;
-const NEON_MID_WIDTH = 7;
-const NEON_MID_BLUR = 14;
-const NEON_MID_ALPHA = 0.55;
-const NEON_CORE_WIDTH = 2.4;
-const NEON_CORE_BLUR = 6;
-const NEON_JOINT_RADIUS = 2.6;
+// --- Shared neon "glow" rendering -------------------------------------------
+// Both the hand skeleton and the drawn trail use the same layered-bloom
+// technique: several wide, soft, additively-blended passes build up a
+// colored glow, then a bright, crisp core line on top reads as the "hot"
+// filament — like a real neon tube. Three layers (rather than the original
+// two) gives a richer, more gradual falloff instead of one flat halo.
+const GLOW_LAYERS = [
+  { width: 22, blur: 40, alpha: 0.14 },
+  { width: 13, blur: 24, alpha: 0.26 },
+  { width: 7, blur: 13, alpha: 0.48 },
+];
+const CORE_WIDTH = 2.4;
+const CORE_BLUR = 6;
+const JOINT_RADIUS = 2.6;
+
+const NEON_GLOW_COLOR = "#ff1258"; // skeleton's saturated red/magenta glow
+const NEON_CORE_COLOR = "#fff2f6"; // skeleton's near-white core "filament"
 // -------------------------------------------------------------------------
 
-// --- Neon trail look ---------------------------------------------------
-// The drawn trail reuses the skeleton's stacked-stroke glow technique (see
-// drawStroke below) but in a distinct cyan, so the persistent drawing
-// reads as clearly separate from the live red/pink hand skeleton on top
-// of it.
-const TRAIL_GLOW_COLOR = "#00e0ff";
-const TRAIL_CORE_COLOR = "#eafeff";
+// --- Trail animation & brush feel -------------------------------------
+// A slow per-stroke brightness pulse (phase-shifted per stroke so multiple
+// strokes don't pulse in lockstep) keeps the drawing feeling alive without
+// being distracting. Kept cheap: it only scales layer alpha, never
+// recomputes geometry.
+const PULSE_PERIOD_MS = 3200;
+const PULSE_DEPTH = 0.15; // fraction of brightness the pulse swings by
+
+// Light-painting brush feel: faster fingertip movement -> thinner line,
+// slower/more deliberate movement -> thicker line. Only the core line
+// varies in width (drawn in small batches below); the glow layers stay a
+// fixed width for performance, since re-stroking a large blurred layer
+// once per batch (instead of once per whole stroke) would be far more
+// expensive for long strokes.
+const MIN_TRAIL_WIDTH = 1.4;
+const MAX_TRAIL_WIDTH = 4.5;
+const SPEED_AT_MIN_WIDTH = 3.2; // px/ms — at/above this speed, thinnest line
+const SPEED_AT_MAX_WIDTH = 0.12; // px/ms — at/below this speed, thickest line
+const CORE_WIDTH_BATCH_SIZE = 5; // points per width-batched core segment
+// -------------------------------------------------------------------------
+
+// --- Trail color picker ----------------------------------------------------
+const DEFAULT_TRAIL_GLOW = "#00e0ff";
+const CORE_LIGHTEN_AMOUNT = 0.88; // how far toward white the core tint is mixed
+
+const PRESET_TRAIL_COLORS = [
+  { name: "Cyan", glow: "#00e0ff" },
+  { name: "Magenta", glow: "#ff2fd0" },
+  { name: "Yellow", glow: "#ffe135" },
+  { name: "Green", glow: "#39ff6a" },
+  { name: "Orange", glow: "#ff8a1e" },
+  { name: "White", glow: "#ffffff" },
+];
 // -------------------------------------------------------------------------
 
 // --- Gesture detection -----------------------------------------------------
 // A finger's "openness" is how much farther its tip sits from the palm
 // center compared to its own middle (PIP) joint: extended fingers keep
 // growing that distance all the way to the tip, curled ones fold the tip
-// back in toward the palm past the PIP. Separate extended/curled
-// thresholds (rather than one midpoint) leave a dead zone for
-// half-curled fingers, so ambiguous poses don't flicker between gestures.
-const FINGER_EXTENDED_RATIO = 1.2;
-const FINGER_CURLED_RATIO = 0.85;
+// back in toward the palm past the PIP.
+//
+// Each bucket has separate enter/exit ratios, creating hysteresis: once a
+// finger has settled into "extended" it takes a bigger backward swing
+// (below the EXIT ratio, not just below the ENTER ratio) to leave it, and
+// likewise for "curled". Without this, a ratio hovering right at a single
+// boundary flickers the gesture in and out every other frame. The base
+// thresholds are also deliberately a bit looser than a tight fist/full
+// extension, so the gesture triggers reliably across different hand sizes
+// and distances from the camera rather than requiring an exaggerated pose.
+const FINGER_EXTENDED_ENTER = 1.15;
+const FINGER_EXTENDED_EXIT = 1.05;
+const FINGER_CURLED_ENTER = 0.9;
+const FINGER_CURLED_EXIT = 1.0;
 
 // [pip-equivalent, tip] landmark indices per finger. Thumb uses its IP
 // joint (3) in place of a PIP, since it only has two non-wrist joints.
@@ -92,8 +129,7 @@ const Webcam = {
   },
 };
 
-// Full-screen black canvas the neon skeleton/trails will render onto in
-// later steps. For now it's just sized correctly and cleared each frame.
+// Full-screen black canvas the neon skeleton/trails render onto.
 const Canvas = {
   canvas: null,
   ctx: null,
@@ -135,6 +171,13 @@ const HandTracker = {
         baseOptions: { modelAssetPath: HAND_MODEL_URL, delegate: "GPU" },
         runningMode: "VIDEO",
         numHands: MAX_HANDS,
+        // MediaPipe's defaults are all 0.5. Nudging them down trades a
+        // small amount of false-positive risk for hands being detected
+        // sooner and tracked through brief motion blur/occlusion instead
+        // of dropping out and flickering the skeleton off.
+        minHandDetectionConfidence: 0.4,
+        minHandPresenceConfidence: 0.4,
+        minTrackingConfidence: 0.4,
       });
       setStatus("hand-status", "hand: ready", "ok");
       return true;
@@ -183,9 +226,30 @@ function resolveHandedness(rawLabel) {
   return "unknown";
 }
 
-// Distance between two {x, y} points in normalized landmark space.
+// Distance between two {x, y} points (works for normalized landmark space
+// or canvas pixel space — it's the same formula either way).
 function distance(a, b) {
   return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+// Hysteresis state machine for one finger's extended/curled/neutral
+// bucket — see the FINGER_*_ENTER/EXIT comment above for why this exists.
+function fingerStateWithHysteresis(ratio, prevState) {
+  if (prevState === "extended") {
+    if (ratio >= FINGER_EXTENDED_EXIT) return "extended";
+    return ratio <= FINGER_CURLED_ENTER ? "curled" : "neutral";
+  }
+  if (prevState === "curled") {
+    if (ratio <= FINGER_CURLED_EXIT) return "curled";
+    return ratio >= FINGER_EXTENDED_ENTER ? "extended" : "neutral";
+  }
+  if (ratio >= FINGER_EXTENDED_ENTER) return "extended";
+  if (ratio <= FINGER_CURLED_ENTER) return "curled";
+  return "neutral";
 }
 
 const GestureDetector = {
@@ -200,43 +264,41 @@ const GestureDetector = {
   },
 
   // Returns { thumb, index, middle, ring, pinky }, each { ratio, state }
-  // where state is "extended", "curled", or "neutral" (ambiguous, between
-  // the two thresholds). The raw ratio is kept (not just the bucketed
-  // state) so the debug panel can show real numbers for threshold tuning.
-  fingerStates(landmarks) {
+  // where state is "extended", "curled", or "neutral". Pass the previous
+  // frame's result as `prevStates` to get hysteresis; omit it (or pass
+  // null) to classify from a clean slate.
+  fingerStates(landmarks, prevStates) {
     const palm = this._palmCenter(landmarks);
     const states = {};
     for (const [name, [pipIndex, tipIndex]] of Object.entries(FINGER_JOINTS)) {
       const pipDist = distance(landmarks[pipIndex], palm);
       const tipDist = distance(landmarks[tipIndex], palm);
       const ratio = tipDist / pipDist;
-      let state = "neutral";
-      if (ratio >= FINGER_EXTENDED_RATIO) state = "extended";
-      else if (ratio <= FINGER_CURLED_RATIO) state = "curled";
-      states[name] = { ratio, state };
+      const prevState = prevStates?.[name]?.state ?? "neutral";
+      states[name] = { ratio, state: fingerStateWithHysteresis(ratio, prevState) };
     }
     return states;
   },
 
-  // Returns "pointing" (index extended, middle/ring/pinky curled — thumb
-  // ignored), "open_palm" (all five fingers extended), or "none", from
-  // already-computed finger states (see fingerStates above).
+  // Returns "pointing", "open_palm", or "none" from already-computed
+  // finger states (see fingerStates above).
+  //
+  // Pointing only requires index extended and middle/ring/pinky *not*
+  // extended (curled OR neutral both count) rather than demanding a tight
+  // fist-like curl on all three — real "point" poses rarely curl every
+  // other finger all the way in, so requiring that made the gesture
+  // unreliable. Open palm is the mirror image: every finger just has to
+  // be not curled.
   classifyFromStates(f) {
     if (
       f.index.state === "extended" &&
-      f.middle.state === "curled" &&
-      f.ring.state === "curled" &&
-      f.pinky.state === "curled"
+      f.middle.state !== "extended" &&
+      f.ring.state !== "extended" &&
+      f.pinky.state !== "extended"
     ) {
       return "pointing";
     }
-    if (
-      f.thumb.state === "extended" &&
-      f.index.state === "extended" &&
-      f.middle.state === "extended" &&
-      f.ring.state === "extended" &&
-      f.pinky.state === "extended"
-    ) {
+    if ([f.thumb, f.index, f.middle, f.ring, f.pinky].every((finger) => finger.state !== "curled")) {
       return "open_palm";
     }
     return "none";
@@ -258,8 +320,8 @@ const STATE_ABBR = { extended: "E", curled: "C", neutral: "-" };
 
 // Compact one-line dump of every finger's raw ratio + bucketed state, e.g.
 // "th:1.40E ix:1.85E md:0.62C rg:0.58C pk:0.51C" — lets you read off real
-// numbers against FINGER_EXTENDED_RATIO/FINGER_CURLED_RATIO while posing,
-// instead of only seeing the final pointing/open_palm/none verdict.
+// numbers against the finger thresholds while posing, instead of only
+// seeing the final pointing/open_palm/none verdict.
 function formatFingerStates(states) {
   return Object.entries(states)
     .map(([name, { ratio, state }]) => `${FINGER_ABBR[name]}:${ratio.toFixed(2)}${STATE_ABBR[state]}`)
@@ -285,12 +347,72 @@ function updateGestureDebugPanel(sideInfo) {
   }
 }
 
+// --- Color helpers (for deriving a near-white core tint from any glow
+// color, preset or custom, so the neon-tube look stays consistent) --------
+function hexToRgb(hex) {
+  const clean = hex.replace("#", "");
+  const full = clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean;
+  const num = parseInt(full, 16);
+  return { r: (num >> 16) & 255, g: (num >> 8) & 255, b: num & 255 };
+}
+
+function rgbToHex(r, g, b) {
+  return "#" + [r, g, b].map((c) => clamp(Math.round(c), 0, 255).toString(16).padStart(2, "0")).join("");
+}
+
+function lightenHex(hex, amount) {
+  const { r, g, b } = hexToRgb(hex);
+  const mix = (c) => c + (255 - c) * amount;
+  return rgbToHex(mix(r), mix(g), mix(b));
+}
+
+// --- Trail color picker UI --------------------------------------------
+const ColorPicker = {
+  current: { glow: DEFAULT_TRAIL_GLOW, core: lightenHex(DEFAULT_TRAIL_GLOW, CORE_LIGHTEN_AMOUNT) },
+
+  init() {
+    const panel = document.getElementById("color-picker");
+    const customInput = document.getElementById("color-custom");
+
+    for (const { name, glow } of PRESET_TRAIL_COLORS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "color-swatch";
+      btn.style.setProperty("--swatch-color", glow);
+      btn.dataset.glow = glow.toLowerCase();
+      btn.setAttribute("aria-label", name);
+      btn.title = name;
+      if (glow.toLowerCase() === DEFAULT_TRAIL_GLOW.toLowerCase()) btn.classList.add("active");
+      btn.addEventListener("click", () => this.select(glow));
+      panel.insertBefore(btn, customInput);
+    }
+
+    customInput.addEventListener("input", (e) => this.select(e.target.value));
+  },
+
+  select(glowHex) {
+    this.current = { glow: glowHex, core: lightenHex(glowHex, CORE_LIGHTEN_AMOUNT) };
+    const panel = document.getElementById("color-picker");
+    const normalized = glowHex.toLowerCase();
+    for (const btn of panel.querySelectorAll(".color-swatch")) {
+      btn.classList.toggle("active", btn.dataset.glow === normalized);
+    }
+    document.getElementById("color-custom").classList.toggle("active", !panel.querySelector(`.color-swatch[data-glow="${normalized}"]`));
+  },
+};
+
 // --- Drawing & drag state ---------------------------------------------
-// `strokes` holds the persistent drawing: an array of strokes, each an
-// array of {x, y} points in canvas pixel space (post object-fit-cover +
-// mirror mapping). `currentStroke` is a reference to whichever stroke is
-// actively growing while the right hand is pointing (also present inside
-// `strokes`) — null when the right hand isn't currently pointing.
+// `strokes` holds the persistent drawing: an array of stroke objects
+// { points, glowColor, coreColor, phase }. `points` is an array of
+// { x, y, t, width } in canvas pixel space (post object-fit-cover +
+// mirror mapping), with `t` (the timestamp it was added) and `width` (its
+// speed-derived brush width) used for the animated/brush-feel rendering
+// below. `glowColor`/`coreColor` are captured from the color picker at
+// the moment the stroke was started, so existing strokes keep their
+// original color even after the picker selection changes. `currentStroke`
+// is a reference to whichever stroke is actively growing while the right
+// hand is pointing (also present inside `strokes`) — null when the right
+// hand isn't currently pointing.
 const DrawingState = {
   strokes: [],
   currentStroke: null,
@@ -303,6 +425,43 @@ const DrawingState = {
 const InteractionState = {
   leftPalmPrev: null,
 };
+
+// Exponential-moving-average smoothing for the drawn fingertip position,
+// so the trail doesn't visibly jitter from raw per-frame landmark noise.
+// Reset to null whenever a stroke ends, so the next stroke starts exactly
+// at the raw position instead of smoothing in from wherever the last
+// stroke left off.
+const SmoothingState = {
+  rightTip: null,
+};
+const TIP_SMOOTHING_ALPHA = 0.45; // 0..1 — higher = snappier/less smoothing
+
+function smoothTip(rawTip) {
+  if (!SmoothingState.rightTip) {
+    SmoothingState.rightTip = { x: rawTip.x, y: rawTip.y };
+  } else {
+    SmoothingState.rightTip.x += TIP_SMOOTHING_ALPHA * (rawTip.x - SmoothingState.rightTip.x);
+    SmoothingState.rightTip.y += TIP_SMOOTHING_ALPHA * (rawTip.y - SmoothingState.rightTip.y);
+  }
+  // Return a copy — callers store this in the stroke's point list, and it
+  // must not keep aliasing the mutable accumulator above (or every past
+  // point would silently move along with it every frame).
+  return { x: SmoothingState.rightTip.x, y: SmoothingState.rightTip.y };
+}
+
+// Maps a speed (canvas px per ms) to a brush width — slower movement reads
+// as a thicker line, faster movement as a thinner one, like a real
+// light-painting brush.
+function widthForSpeed(speedPxPerMs) {
+  const t = clamp((speedPxPerMs - SPEED_AT_MAX_WIDTH) / (SPEED_AT_MIN_WIDTH - SPEED_AT_MAX_WIDTH), 0, 1);
+  return MAX_TRAIL_WIDTH + (MIN_TRAIL_WIDTH - MAX_TRAIL_WIDTH) * t;
+}
+
+// Tracks each hand's finger states across frames (see fingerStateWithHysteresis)
+// — reset to null whenever that side has no hand, so hysteresis doesn't
+// carry over stale bias into a totally different pose next time a hand
+// appears.
+const GestureMemory = { Right: null, Left: null };
 
 // Maps a normalized point in the *video's own frame* to a mirrored pixel
 // position on the full-screen canvas, accounting for the object-fit: cover
@@ -319,54 +478,12 @@ function mapVideoToCanvas(nx, ny, videoW, videoH, canvasW, canvasH) {
   return { x: canvasW - screenX, y: screenY };
 }
 
-function strokeHandConnections(ctx, points) {
+function pathHandConnections(ctx, points) {
   ctx.beginPath();
   for (const [a, b] of HAND_CONNECTIONS) {
     ctx.moveTo(points[a].x, points[a].y);
     ctx.lineTo(points[b].x, points[b].y);
   }
-  ctx.stroke();
-}
-
-// Draws one hand's skeleton as a glowing neon tube: two wide, soft,
-// additively-blended passes build up the colored glow, then a bright core
-// line (plus small joint dots) reads as the "hot" tube itself.
-function drawHandSkeleton(landmarks, videoW, videoH) {
-  const ctx = Canvas.ctx;
-  const points = landmarks.map((lm) => mapVideoToCanvas(lm.x, lm.y, videoW, videoH, Canvas.width, Canvas.height));
-
-  ctx.save();
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-  ctx.strokeStyle = NEON_GLOW_COLOR;
-  ctx.shadowColor = NEON_GLOW_COLOR;
-  ctx.globalCompositeOperation = "lighter";
-
-  ctx.globalAlpha = NEON_OUTER_ALPHA;
-  ctx.lineWidth = NEON_OUTER_WIDTH;
-  ctx.shadowBlur = NEON_OUTER_BLUR;
-  strokeHandConnections(ctx, points);
-
-  ctx.globalAlpha = NEON_MID_ALPHA;
-  ctx.lineWidth = NEON_MID_WIDTH;
-  ctx.shadowBlur = NEON_MID_BLUR;
-  strokeHandConnections(ctx, points);
-
-  ctx.globalCompositeOperation = "source-over";
-  ctx.globalAlpha = 1;
-  ctx.strokeStyle = NEON_CORE_COLOR;
-  ctx.lineWidth = NEON_CORE_WIDTH;
-  ctx.shadowBlur = NEON_CORE_BLUR;
-  strokeHandConnections(ctx, points);
-
-  ctx.fillStyle = NEON_CORE_COLOR;
-  for (const p of points) {
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, NEON_JOINT_RADIUS, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  ctx.restore();
 }
 
 function pathPolyline(ctx, points) {
@@ -377,45 +494,100 @@ function pathPolyline(ctx, points) {
   }
 }
 
-// Draws one persistent stroke using the same stacked-glow technique as
-// drawHandSkeleton, in the distinct cyan trail color.
-function drawStroke(points) {
-  if (points.length < 2) return;
-  const ctx = Canvas.ctx;
-
+// Strokes `buildPath` several times with progressively wider/softer/more
+// transparent settings, additively blended, to build up a colored glow.
+// Shared by the hand skeleton and the drawn trail — only the color (and,
+// for the trail, a brightness-pulse multiplier) differs between them.
+function renderGlowLayers(ctx, buildPath, glowColor, alphaMultiplier = 1) {
   ctx.save();
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
-  ctx.strokeStyle = TRAIL_GLOW_COLOR;
-  ctx.shadowColor = TRAIL_GLOW_COLOR;
+  ctx.strokeStyle = glowColor;
+  ctx.shadowColor = glowColor;
   ctx.globalCompositeOperation = "lighter";
 
-  ctx.globalAlpha = NEON_OUTER_ALPHA;
-  ctx.lineWidth = NEON_OUTER_WIDTH;
-  ctx.shadowBlur = NEON_OUTER_BLUR;
-  pathPolyline(ctx, points);
-  ctx.stroke();
-
-  ctx.globalAlpha = NEON_MID_ALPHA;
-  ctx.lineWidth = NEON_MID_WIDTH;
-  ctx.shadowBlur = NEON_MID_BLUR;
-  pathPolyline(ctx, points);
-  ctx.stroke();
-
-  ctx.globalCompositeOperation = "source-over";
-  ctx.globalAlpha = 1;
-  ctx.strokeStyle = TRAIL_CORE_COLOR;
-  ctx.lineWidth = NEON_CORE_WIDTH;
-  ctx.shadowBlur = NEON_CORE_BLUR;
-  pathPolyline(ctx, points);
-  ctx.stroke();
+  for (const layer of GLOW_LAYERS) {
+    ctx.globalAlpha = layer.alpha * alphaMultiplier;
+    ctx.lineWidth = layer.width;
+    ctx.shadowBlur = layer.blur;
+    buildPath();
+    ctx.stroke();
+  }
 
   ctx.restore();
 }
 
-function drawAllStrokes() {
+// Draws one hand's skeleton as a glowing neon tube: the shared layered
+// glow, then a bright core line (plus small joint dots) that reads as the
+// "hot" tube itself.
+function drawHandSkeleton(landmarks, videoW, videoH) {
+  const ctx = Canvas.ctx;
+  const points = landmarks.map((lm) => mapVideoToCanvas(lm.x, lm.y, videoW, videoH, Canvas.width, Canvas.height));
+  const buildPath = () => pathHandConnections(ctx, points);
+
+  renderGlowLayers(ctx, buildPath, NEON_GLOW_COLOR);
+
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = NEON_CORE_COLOR;
+  ctx.shadowColor = NEON_CORE_COLOR;
+  ctx.shadowBlur = CORE_BLUR;
+  ctx.lineWidth = CORE_WIDTH;
+  buildPath();
+  ctx.stroke();
+
+  ctx.fillStyle = NEON_CORE_COLOR;
+  for (const p of points) {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, JOINT_RADIUS, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+// Draws the crisp core of a trail stroke in small width-batched segments,
+// so the line can visibly thicken/thin with drawing speed (see
+// widthForSpeed) without needing a full stroke() call per point — only
+// this cheap, small, low-blur layer varies width; the glow stays a fixed
+// width for performance.
+function drawStrokeCore(ctx, points, coreColor) {
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = coreColor;
+  ctx.shadowColor = coreColor;
+  ctx.shadowBlur = CORE_BLUR;
+
+  for (let i = 0; i < points.length - 1; i += CORE_WIDTH_BATCH_SIZE) {
+    const end = Math.min(i + CORE_WIDTH_BATCH_SIZE, points.length - 1);
+    ctx.lineWidth = points[end].width ?? CORE_WIDTH;
+    ctx.beginPath();
+    ctx.moveTo(points[i].x, points[i].y);
+    for (let j = i + 1; j <= end; j++) ctx.lineTo(points[j].x, points[j].y);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+// Draws one persistent stroke: the shared layered glow (brightness-pulsed
+// over time, phase-shifted per stroke) plus the speed-varying core.
+function drawStroke(stroke, nowMs) {
+  const points = stroke.points;
+  if (points.length < 2) return;
+  const ctx = Canvas.ctx;
+
+  const pulse = 1 - PULSE_DEPTH + PULSE_DEPTH * (0.5 + 0.5 * Math.sin((nowMs / PULSE_PERIOD_MS) * Math.PI * 2 + stroke.phase));
+  renderGlowLayers(ctx, () => pathPolyline(ctx, points), stroke.glowColor, pulse);
+  drawStrokeCore(ctx, points, stroke.coreColor);
+}
+
+function drawAllStrokes(nowMs) {
   for (const stroke of DrawingState.strokes) {
-    drawStroke(stroke);
+    drawStroke(stroke, nowMs);
   }
 }
 
@@ -434,7 +606,7 @@ function canvasPalmCenter(points) {
 
 function translateAllStrokes(dx, dy) {
   for (const stroke of DrawingState.strokes) {
-    for (const p of stroke) {
+    for (const p of stroke.points) {
       p.x += dx;
       p.y += dy;
     }
@@ -443,29 +615,49 @@ function translateAllStrokes(dx, dy) {
 
 function endCurrentStroke() {
   DrawingState.currentStroke = null;
+  SmoothingState.rightTip = null;
 }
 
 // While the right hand is pointing, appends the index fingertip's current
-// canvas position to the active stroke (starting a new one if needed).
-// Any other gesture — or no right hand at all — ends the current stroke,
-// so the next pointing gesture starts a fresh one. Returns
-// { gesture, fingerStates } (or null if no right hand was detected) for
-// the debug panel.
-function processRightHand(hand, videoW, videoH) {
+// (smoothed) canvas position to the active stroke (starting a new one,
+// with the currently-selected color, if needed). Any other gesture — or
+// no right hand at all — ends the current stroke, so the next pointing
+// gesture starts a fresh one. Returns { gesture, fingerStates } (or null
+// if no right hand was detected) for the debug panel.
+function processRightHand(hand, videoW, videoH, nowMs) {
   if (!hand) {
     endCurrentStroke();
+    GestureMemory.Right = null;
     return null;
   }
 
-  const fingerStates = GestureDetector.fingerStates(hand.landmarks);
+  const fingerStates = GestureDetector.fingerStates(hand.landmarks, GestureMemory.Right);
+  GestureMemory.Right = fingerStates;
   const gesture = GestureDetector.classifyFromStates(fingerStates);
+
   if (gesture === "pointing") {
-    const tip = mapVideoToCanvas(hand.landmarks[8].x, hand.landmarks[8].y, videoW, videoH, Canvas.width, Canvas.height);
+    const rawTip = mapVideoToCanvas(hand.landmarks[8].x, hand.landmarks[8].y, videoW, videoH, Canvas.width, Canvas.height);
+    const tip = smoothTip(rawTip);
+
     if (!DrawingState.currentStroke) {
-      DrawingState.currentStroke = [];
+      DrawingState.currentStroke = {
+        points: [],
+        glowColor: ColorPicker.current.glow,
+        coreColor: ColorPicker.current.core,
+        phase: Math.random() * Math.PI * 2,
+      };
       DrawingState.strokes.push(DrawingState.currentStroke);
     }
-    DrawingState.currentStroke.push(tip);
+
+    const points = DrawingState.currentStroke.points;
+    const prevPoint = points[points.length - 1];
+    let width = MAX_TRAIL_WIDTH;
+    if (prevPoint) {
+      const dt = Math.max(nowMs - prevPoint.t, 1);
+      const speed = distance(tip, prevPoint) / dt;
+      width = widthForSpeed(speed);
+    }
+    points.push({ x: tip.x, y: tip.y, t: nowMs, width });
   } else {
     endCurrentStroke();
   }
@@ -480,11 +672,14 @@ function processRightHand(hand, videoW, videoH) {
 function processLeftHand(hand, videoW, videoH) {
   if (!hand) {
     InteractionState.leftPalmPrev = null;
+    GestureMemory.Left = null;
     return null;
   }
 
-  const fingerStates = GestureDetector.fingerStates(hand.landmarks);
+  const fingerStates = GestureDetector.fingerStates(hand.landmarks, GestureMemory.Left);
+  GestureMemory.Left = fingerStates;
   const gesture = GestureDetector.classifyFromStates(fingerStates);
+
   if (gesture === "open_palm") {
     const points = hand.landmarks.map((lm) => mapVideoToCanvas(lm.x, lm.y, videoW, videoH, Canvas.width, Canvas.height));
     const palm = canvasPalmCenter(points);
@@ -534,14 +729,14 @@ function mainLoop(nowMs) {
   // Update the persistent drawing (new/continued trail points, or a drag
   // translation) before rendering, so the trail's newest point and this
   // frame's drag both show up in the same frame they're computed.
-  const rightInfo = processRightHand(rightHand, videoW, videoH);
+  const rightInfo = processRightHand(rightHand, videoW, videoH, nowMs);
   const leftInfo = processLeftHand(leftHand, videoW, videoH);
   logGestureChange("Right", rightInfo, "lastRightGesture");
   logGestureChange("Left", leftInfo, "lastLeftGesture");
 
   // Drawn strokes render first, the live skeleton on top, so the hand
   // itself is always visible above the drawing it's making.
-  drawAllStrokes();
+  drawAllStrokes(nowMs);
   for (const hand of hands) {
     drawHandSkeleton(hand.landmarks, videoW, videoH);
   }
@@ -563,6 +758,7 @@ function setupKeyboardControls() {
 async function init() {
   Canvas.init();
   setupKeyboardControls();
+  ColorPicker.init();
   await Promise.all([Webcam.init(), HandTracker.init()]);
   requestAnimationFrame(mainLoop);
 }
