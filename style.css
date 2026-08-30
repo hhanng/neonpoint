@@ -181,3 +181,33 @@ html, body {
   border: none;
   border-radius: 50%;
 }
+
+#clear-button {
+  position: fixed;
+  top: 3.7rem;
+  right: 1rem;
+  z-index: 10;
+  padding: 0.4rem 0.9rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  backdrop-filter: blur(6px);
+  color: #ff6b8a;
+  font-size: 0.75rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, transform 0.12s ease;
+}
+
+#clear-button:hover {
+  background: #ff1258;
+  border-color: #ff1258;
+  color: #fff;
+  transform: scale(1.04);
+}
+
+#clear-button:active {
+  transform: scale(0.97);
+}

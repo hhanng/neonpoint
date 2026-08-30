@@ -75,7 +75,7 @@ const PRESET_TRAIL_COLORS = [
 ];
 // -------------------------------------------------------------------------
 
-// --- Gesture detection -----------------------------------------------------
+// --- Gesture detection (right hand: open-palm drag) -------------------
 // A finger's "openness" is how much farther its tip sits from the palm
 // center compared to its own middle (PIP) joint: extended fingers keep
 // growing that distance all the way to the tip, curled ones fold the tip
@@ -85,14 +85,18 @@ const PRESET_TRAIL_COLORS = [
 // finger has settled into "extended" it takes a bigger backward swing
 // (below the EXIT ratio, not just below the ENTER ratio) to leave it, and
 // likewise for "curled". Without this, a ratio hovering right at a single
-// boundary flickers the gesture in and out every other frame. The base
-// thresholds are also deliberately a bit looser than a tight fist/full
-// extension, so the gesture triggers reliably across different hand sizes
-// and distances from the camera rather than requiring an exaggerated pose.
+// boundary flickers the gesture in and out every other frame.
+//
+// Only the open-palm (drag) gesture uses this system now — it only cares
+// whether a finger counts as "curled" (open-palm requires none of them
+// to), so the curled thresholds are loosened specifically to make
+// dragging trigger reliably across different hand sizes/distances from
+// the camera. The extended thresholds are kept only for the debug panel's
+// diagnostic readout.
 const FINGER_EXTENDED_ENTER = 1.15;
 const FINGER_EXTENDED_EXIT = 1.05;
-const FINGER_CURLED_ENTER = 0.9;
-const FINGER_CURLED_EXIT = 1.0;
+const FINGER_CURLED_ENTER = 0.8;
+const FINGER_CURLED_EXIT = 0.9;
 
 // [pip-equivalent, tip] landmark indices per finger. Thumb uses its IP
 // joint (3) in place of a PIP, since it only has two non-wrist joints.
@@ -104,6 +108,18 @@ const FINGER_JOINTS = {
   pinky: [18, 20],
 };
 const PALM_CENTER_LANDMARKS = [0, 5, 9, 13, 17]; // wrist + the four finger MCPs
+// -------------------------------------------------------------------------
+
+// --- Draw trigger (left hand: index-extended) ---------------------------
+// Drawing starts whenever the index fingertip (8) is simply farther from
+// the palm center than the index's own base knuckle (5) by some margin —
+// regardless of what the other three fingers are doing. This is
+// deliberately simpler (and faster/more forgiving to trigger) than the
+// old fist-plus-point gesture, which required a tight curl on three other
+// fingers at the same time. Hysteresis (separate enter/exit ratios) keeps
+// drawing from flickering on/off right at the boundary.
+const INDEX_DRAW_ENTER_RATIO = 1.2;
+const INDEX_DRAW_EXIT_RATIO = 1.0;
 // -------------------------------------------------------------------------
 
 const Webcam = {
@@ -236,6 +252,19 @@ function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
 }
 
+// Centroid of the palm-defining landmarks in normalized video space —
+// shared reference point for both the open-palm finger-state system and
+// the simplified index-extended draw trigger below.
+function palmCenter(landmarks) {
+  let x = 0;
+  let y = 0;
+  for (const i of PALM_CENTER_LANDMARKS) {
+    x += landmarks[i].x;
+    y += landmarks[i].y;
+  }
+  return { x: x / PALM_CENTER_LANDMARKS.length, y: y / PALM_CENTER_LANDMARKS.length };
+}
+
 // Hysteresis state machine for one finger's extended/curled/neutral
 // bucket — see the FINGER_*_ENTER/EXIT comment above for why this exists.
 function fingerStateWithHysteresis(ratio, prevState) {
@@ -253,22 +282,12 @@ function fingerStateWithHysteresis(ratio, prevState) {
 }
 
 const GestureDetector = {
-  _palmCenter(landmarks) {
-    let x = 0;
-    let y = 0;
-    for (const i of PALM_CENTER_LANDMARKS) {
-      x += landmarks[i].x;
-      y += landmarks[i].y;
-    }
-    return { x: x / PALM_CENTER_LANDMARKS.length, y: y / PALM_CENTER_LANDMARKS.length };
-  },
-
   // Returns { thumb, index, middle, ring, pinky }, each { ratio, state }
   // where state is "extended", "curled", or "neutral". Pass the previous
   // frame's result as `prevStates` to get hysteresis; omit it (or pass
   // null) to classify from a clean slate.
   fingerStates(landmarks, prevStates) {
-    const palm = this._palmCenter(landmarks);
+    const palm = palmCenter(landmarks);
     const states = {};
     for (const [name, [pipIndex, tipIndex]] of Object.entries(FINGER_JOINTS)) {
       const pipDist = distance(landmarks[pipIndex], palm);
@@ -280,24 +299,9 @@ const GestureDetector = {
     return states;
   },
 
-  // Returns "pointing", "open_palm", or "none" from already-computed
-  // finger states (see fingerStates above).
-  //
-  // Pointing only requires index extended and middle/ring/pinky *not*
-  // extended (curled OR neutral both count) rather than demanding a tight
-  // fist-like curl on all three — real "point" poses rarely curl every
-  // other finger all the way in, so requiring that made the gesture
-  // unreliable. Open palm is the mirror image: every finger just has to
-  // be not curled.
+  // Returns "open_palm" or "none" from already-computed finger states
+  // (see fingerStates above) — every finger just has to be not curled.
   classifyFromStates(f) {
-    if (
-      f.index.state === "extended" &&
-      f.middle.state !== "extended" &&
-      f.ring.state !== "extended" &&
-      f.pinky.state !== "extended"
-    ) {
-      return "pointing";
-    }
     if ([f.thumb, f.index, f.middle, f.ring, f.pinky].every((finger) => finger.state !== "curled")) {
       return "open_palm";
     }
@@ -309,9 +313,26 @@ const GestureDetector = {
   },
 };
 
+// Ratio of the index fingertip's distance from the palm center to the
+// index MCP's (landmark 5) distance from the palm center — the simplified,
+// single-finger measure the left hand's draw trigger uses (see
+// INDEX_DRAW_ENTER_RATIO/EXIT_RATIO above).
+function indexExtendedRatio(landmarks) {
+  const palm = palmCenter(landmarks);
+  const mcpDist = distance(landmarks[5], palm);
+  const tipDist = distance(landmarks[8], palm);
+  return tipDist / mcpDist;
+}
+
+// Hysteresis for the draw trigger: once drawing has started it takes a
+// bigger fold-back (below the exit ratio, not just below the enter ratio)
+// to stop it.
+function isIndexExtended(ratio, wasExtended) {
+  return ratio >= (wasExtended ? INDEX_DRAW_EXIT_RATIO : INDEX_DRAW_ENTER_RATIO);
+}
+
 function formatGesture(gesture) {
-  if (gesture === "pointing") return "Pointing";
-  if (gesture === "open_palm") return "Open Palm";
+  if (gesture === "open_palm") return "Open Palm (dragging)";
   return "None";
 }
 
@@ -321,29 +342,36 @@ const STATE_ABBR = { extended: "E", curled: "C", neutral: "-" };
 // Compact one-line dump of every finger's raw ratio + bucketed state, e.g.
 // "th:1.40E ix:1.85E md:0.62C rg:0.58C pk:0.51C" — lets you read off real
 // numbers against the finger thresholds while posing, instead of only
-// seeing the final pointing/open_palm/none verdict.
+// seeing the final open_palm/none verdict.
 function formatFingerStates(states) {
   return Object.entries(states)
     .map(([name, { ratio, state }]) => `${FINGER_ABBR[name]}:${ratio.toFixed(2)}${STATE_ABBR[state]}`)
     .join(" ");
 }
 
-// Updates the on-screen "Right: ..." / "Left: ..." debug labels from the
-// { gesture, fingerStates } computed this frame by
-// processRightHand/processLeftHand — a side with no hand present that
-// frame is passed as null and shown as not detected rather than left
-// stale.
-function updateGestureDebugPanel(sideInfo) {
-  for (const side of ["Right", "Left"]) {
-    const el = document.getElementById(`gesture-${side.toLowerCase()}`);
-    const info = sideInfo[side];
-    if (!info) {
-      el.textContent = `${side}: not detected`;
-      el.classList.remove("active");
-      continue;
-    }
-    el.textContent = `${side}: ${formatGesture(info.gesture)} — ${formatFingerStates(info.fingerStates)}`;
-    el.classList.toggle("active", info.gesture === "pointing" || info.gesture === "open_palm");
+// Updates the on-screen "Right: ..." / "Left: ..." debug labels. The two
+// sides use different detection systems now (left draws via the simple
+// index-extended ratio, right drags via the 5-finger open-palm
+// classifier), so each gets its own readout format. A side with no hand
+// present that frame is passed as null and shown as not detected rather
+// than left stale.
+function updateGestureDebugPanel(leftInfo, rightInfo) {
+  const leftEl = document.getElementById("gesture-left");
+  if (!leftInfo) {
+    leftEl.textContent = "Left: not detected";
+    leftEl.classList.remove("active");
+  } else {
+    leftEl.textContent = `Left: ${leftInfo.drawing ? "Drawing" : "Idle"} — ix:${leftInfo.ratio.toFixed(2)}`;
+    leftEl.classList.toggle("active", leftInfo.drawing);
+  }
+
+  const rightEl = document.getElementById("gesture-right");
+  if (!rightInfo) {
+    rightEl.textContent = "Right: not detected";
+    rightEl.classList.remove("active");
+  } else {
+    rightEl.textContent = `Right: ${formatGesture(rightInfo.gesture)} — ${formatFingerStates(rightInfo.fingerStates)}`;
+    rightEl.classList.toggle("active", rightInfo.gesture === "open_palm");
   }
 }
 
@@ -410,20 +438,20 @@ const ColorPicker = {
 // below. `glowColor`/`coreColor` are captured from the color picker at
 // the moment the stroke was started, so existing strokes keep their
 // original color even after the picker selection changes. `currentStroke`
-// is a reference to whichever stroke is actively growing while the right
-// hand is pointing (also present inside `strokes`) — null when the right
-// hand isn't currently pointing.
+// is a reference to whichever stroke is actively growing while the left
+// hand's index finger is extended (also present inside `strokes`) — null
+// when it isn't.
 const DrawingState = {
   strokes: [],
   currentStroke: null,
 };
 
-// Tracks the left palm's previous canvas position across frames while it's
-// held open, so we can compute frame-to-frame movement deltas to drag the
-// drawing by. Reset to null whenever the open-palm gesture isn't active,
-// so the next grab doesn't jump using a stale position.
+// Tracks the right palm's previous canvas position across frames while
+// it's held open, so we can compute frame-to-frame movement deltas to drag
+// the drawing by. Reset to null whenever the open-palm gesture isn't
+// active, so the next grab doesn't jump using a stale position.
 const InteractionState = {
-  leftPalmPrev: null,
+  rightPalmPrev: null,
 };
 
 // Exponential-moving-average smoothing for the drawn fingertip position,
@@ -432,21 +460,21 @@ const InteractionState = {
 // at the raw position instead of smoothing in from wherever the last
 // stroke left off.
 const SmoothingState = {
-  rightTip: null,
+  leftTip: null,
 };
 const TIP_SMOOTHING_ALPHA = 0.45; // 0..1 — higher = snappier/less smoothing
 
 function smoothTip(rawTip) {
-  if (!SmoothingState.rightTip) {
-    SmoothingState.rightTip = { x: rawTip.x, y: rawTip.y };
+  if (!SmoothingState.leftTip) {
+    SmoothingState.leftTip = { x: rawTip.x, y: rawTip.y };
   } else {
-    SmoothingState.rightTip.x += TIP_SMOOTHING_ALPHA * (rawTip.x - SmoothingState.rightTip.x);
-    SmoothingState.rightTip.y += TIP_SMOOTHING_ALPHA * (rawTip.y - SmoothingState.rightTip.y);
+    SmoothingState.leftTip.x += TIP_SMOOTHING_ALPHA * (rawTip.x - SmoothingState.leftTip.x);
+    SmoothingState.leftTip.y += TIP_SMOOTHING_ALPHA * (rawTip.y - SmoothingState.leftTip.y);
   }
   // Return a copy — callers store this in the stroke's point list, and it
   // must not keep aliasing the mutable accumulator above (or every past
   // point would silently move along with it every frame).
-  return { x: SmoothingState.rightTip.x, y: SmoothingState.rightTip.y };
+  return { x: SmoothingState.leftTip.x, y: SmoothingState.leftTip.y };
 }
 
 // Maps a speed (canvas px per ms) to a brush width — slower movement reads
@@ -457,11 +485,17 @@ function widthForSpeed(speedPxPerMs) {
   return MAX_TRAIL_WIDTH + (MIN_TRAIL_WIDTH - MAX_TRAIL_WIDTH) * t;
 }
 
-// Tracks each hand's finger states across frames (see fingerStateWithHysteresis)
-// — reset to null whenever that side has no hand, so hysteresis doesn't
-// carry over stale bias into a totally different pose next time a hand
-// appears.
-const GestureMemory = { Right: null, Left: null };
+// Tracks the right hand's finger states across frames (see
+// fingerStateWithHysteresis) — reset to null whenever it's not in frame,
+// so hysteresis doesn't carry over stale bias into a totally different
+// pose next time a hand appears. (Only the right hand needs this now —
+// the left hand's draw trigger uses its own simpler hysteresis, tracked
+// in DrawTriggerState below.)
+const GestureMemory = { Right: null };
+
+// Whether the left hand's index finger was counted as "extended" (i.e.
+// drawing) last frame — see isIndexExtended's hysteresis above.
+const DrawTriggerState = { leftExtended: false };
 
 // Maps a normalized point in the *video's own frame* to a mirrored pixel
 // position on the full-screen canvas, accounting for the object-fit: cover
@@ -615,18 +649,18 @@ function translateAllStrokes(dx, dy) {
 
 function endCurrentStroke() {
   DrawingState.currentStroke = null;
-  SmoothingState.rightTip = null;
+  SmoothingState.leftTip = null;
 }
 
-// While the right hand is pointing, appends the index fingertip's current
-// (smoothed) canvas position to the active stroke (starting a new one,
-// with the currently-selected color, if needed). Any other gesture — or
-// no right hand at all — ends the current stroke, so the next pointing
-// gesture starts a fresh one. Returns { gesture, fingerStates } (or null
-// if no right hand was detected) for the debug panel.
-function processRightHand(hand, videoW, videoH, nowMs) {
+// While the right hand is an open palm, translates every existing stroke
+// by the palm's frame-to-frame movement delta, dragging the whole
+// drawing. Resets the tracked previous position whenever the gesture
+// isn't active (or no right hand is detected) so the next grab starts
+// clean instead of jumping. Returns { gesture, fingerStates } (or null if
+// no right hand was detected) for the debug panel.
+function processRightHand(hand, videoW, videoH) {
   if (!hand) {
-    endCurrentStroke();
+    InteractionState.rightPalmPrev = null;
     GestureMemory.Right = null;
     return null;
   }
@@ -635,7 +669,39 @@ function processRightHand(hand, videoW, videoH, nowMs) {
   GestureMemory.Right = fingerStates;
   const gesture = GestureDetector.classifyFromStates(fingerStates);
 
-  if (gesture === "pointing") {
+  if (gesture === "open_palm") {
+    const points = hand.landmarks.map((lm) => mapVideoToCanvas(lm.x, lm.y, videoW, videoH, Canvas.width, Canvas.height));
+    const palm = canvasPalmCenter(points);
+    if (InteractionState.rightPalmPrev) {
+      translateAllStrokes(palm.x - InteractionState.rightPalmPrev.x, palm.y - InteractionState.rightPalmPrev.y);
+    }
+    InteractionState.rightPalmPrev = palm;
+  } else {
+    InteractionState.rightPalmPrev = null;
+  }
+  return { gesture, fingerStates };
+}
+
+// Whenever the left hand's index finger counts as "extended" (see
+// isIndexExtended/INDEX_DRAW_*_RATIO above — independent of what the
+// other three fingers are doing), appends the index fingertip's current
+// (smoothed) canvas position to the active stroke, starting a new one
+// (with the currently-selected color) if needed. Otherwise — or if no
+// left hand is detected — ends the current stroke, so the next extended
+// pose starts a fresh one. Returns { drawing, ratio } (or null if no left
+// hand was detected) for the debug panel.
+function processLeftHand(hand, videoW, videoH, nowMs) {
+  if (!hand) {
+    endCurrentStroke();
+    DrawTriggerState.leftExtended = false;
+    return null;
+  }
+
+  const ratio = indexExtendedRatio(hand.landmarks);
+  const drawing = isIndexExtended(ratio, DrawTriggerState.leftExtended);
+  DrawTriggerState.leftExtended = drawing;
+
+  if (drawing) {
     const rawTip = mapVideoToCanvas(hand.landmarks[8].x, hand.landmarks[8].y, videoW, videoH, Canvas.width, Canvas.height);
     const tip = smoothTip(rawTip);
 
@@ -661,51 +727,18 @@ function processRightHand(hand, videoW, videoH, nowMs) {
   } else {
     endCurrentStroke();
   }
-  return { gesture, fingerStates };
+  return { drawing, ratio };
 }
 
-// While the left hand is an open palm, translates every existing stroke by
-// the palm's frame-to-frame movement delta, dragging the whole drawing.
-// Resets the tracked previous position whenever the gesture isn't active
-// (or no left hand is detected) so the next grab starts clean instead of
-// jumping. Returns { gesture, fingerStates } (or null if no left hand).
-function processLeftHand(hand, videoW, videoH) {
-  if (!hand) {
-    InteractionState.leftPalmPrev = null;
-    GestureMemory.Left = null;
-    return null;
-  }
-
-  const fingerStates = GestureDetector.fingerStates(hand.landmarks, GestureMemory.Left);
-  GestureMemory.Left = fingerStates;
-  const gesture = GestureDetector.classifyFromStates(fingerStates);
-
-  if (gesture === "open_palm") {
-    const points = hand.landmarks.map((lm) => mapVideoToCanvas(lm.x, lm.y, videoW, videoH, Canvas.width, Canvas.height));
-    const palm = canvasPalmCenter(points);
-    if (InteractionState.leftPalmPrev) {
-      translateAllStrokes(palm.x - InteractionState.leftPalmPrev.x, palm.y - InteractionState.leftPalmPrev.y);
-    }
-    InteractionState.leftPalmPrev = palm;
-  } else {
-    InteractionState.leftPalmPrev = null;
-  }
-  return { gesture, fingerStates };
-}
-
-// Logs to the console only when a hand's classified gesture changes, so
-// opening the console and pointing/opening your hand shows a clean trail
-// confirming (or disproving) that "pointing" is ever actually reached —
-// without spamming a line every animation frame.
-const DebugLogState = { lastRightGesture: undefined, lastLeftGesture: undefined };
-function logGestureChange(side, info, stateKey) {
-  const gesture = info ? info.gesture : null;
-  if (gesture === DebugLogState[stateKey]) return;
-  DebugLogState[stateKey] = gesture;
-  console.log(
-    `[neonpoint] ${side} hand gesture -> ${gesture ?? "no hand detected"}`,
-    info ? formatFingerStates(info.fingerStates) : ""
-  );
+// Logs to the console only when a hand's state changes (drawing on/off
+// for the left hand, gesture verdict for the right hand), so opening the
+// console and trying the gestures shows a clean trail confirming what's
+// actually being triggered — without spamming a line every frame.
+const DebugLogState = { left: undefined, right: undefined };
+function logIfChanged(side, stateKey, label, extra) {
+  if (label === DebugLogState[stateKey]) return;
+  DebugLogState[stateKey] = label;
+  console.log(`[neonpoint] ${side} hand -> ${label}`, extra ?? "");
 }
 
 function setStatus(elementId, label, state) {
@@ -723,16 +756,20 @@ function mainLoop(nowMs) {
   const videoW = video?.videoWidth || 0;
   const videoH = video?.videoHeight || 0;
 
+  // Left hand draws, right hand drags (see the module-level comment in
+  // resolveHandedness for why this handedness label already matches what
+  // the user would call "my left hand" / "my right hand" while looking at
+  // the mirrored display — no extra swap needed here).
   const rightHand = hands.find((h) => h.handedness === "Right") || null;
   const leftHand = hands.find((h) => h.handedness === "Left") || null;
 
   // Update the persistent drawing (new/continued trail points, or a drag
   // translation) before rendering, so the trail's newest point and this
   // frame's drag both show up in the same frame they're computed.
-  const rightInfo = processRightHand(rightHand, videoW, videoH, nowMs);
-  const leftInfo = processLeftHand(leftHand, videoW, videoH);
-  logGestureChange("Right", rightInfo, "lastRightGesture");
-  logGestureChange("Left", leftInfo, "lastLeftGesture");
+  const leftInfo = processLeftHand(leftHand, videoW, videoH, nowMs);
+  const rightInfo = processRightHand(rightHand, videoW, videoH);
+  logIfChanged("Left", "left", leftInfo ? (leftInfo.drawing ? "drawing" : "idle") : "no hand detected", leftInfo ? `ix:${leftInfo.ratio.toFixed(2)}` : "");
+  logIfChanged("Right", "right", rightInfo ? rightInfo.gesture : "no hand detected", rightInfo ? formatFingerStates(rightInfo.fingerStates) : "");
 
   // Drawn strokes render first, the live skeleton on top, so the hand
   // itself is always visible above the drawing it's making.
@@ -741,23 +778,33 @@ function mainLoop(nowMs) {
     drawHandSkeleton(hand.landmarks, videoW, videoH);
   }
 
-  updateGestureDebugPanel({ Right: rightInfo, Left: leftInfo });
+  updateGestureDebugPanel(leftInfo, rightInfo);
 
   requestAnimationFrame(mainLoop);
 }
 
+// Clears the persistent drawing immediately — used by both the "C" key
+// and the on-screen Clear button. The live hand skeleton is unaffected
+// since it's rendered independently in mainLoop, not from DrawingState.
+function clearDrawing() {
+  DrawingState.strokes = [];
+  DrawingState.currentStroke = null;
+}
+
 function setupKeyboardControls() {
   window.addEventListener("keydown", (e) => {
-    if (e.key === "c" || e.key === "C") {
-      DrawingState.strokes = [];
-      DrawingState.currentStroke = null;
-    }
+    if (e.key === "c" || e.key === "C") clearDrawing();
   });
+}
+
+function setupClearButton() {
+  document.getElementById("clear-button").addEventListener("click", clearDrawing);
 }
 
 async function init() {
   Canvas.init();
   setupKeyboardControls();
+  setupClearButton();
   ColorPicker.init();
   await Promise.all([Webcam.init(), HandTracker.init()]);
   requestAnimationFrame(mainLoop);
