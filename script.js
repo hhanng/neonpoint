@@ -144,6 +144,19 @@ const DRAW_HOLD_PROGRESS_RADIUS = 16;
 const DRAW_RESUME_GRACE_MS = 600;
 // -------------------------------------------------------------------------
 
+// --- Draw pause (left hand: thumb+index pinch) ---------------------------
+// A second, more deliberate way to pause besides curling the whole finger
+// back: touching the left hand's thumb tip (4) to its index tip (8) pauses
+// drawing immediately, for as long as the pinch is held -- same distance-
+// in-video-pixel-space approach as photobooth's capture pinch, with
+// hysteresis so it doesn't flicker right at the boundary. It feeds the
+// exact same pause/fast-resume machinery as curling the finger (see
+// DRAW_RESUME_GRACE_MS above): release the pinch quickly and drawing picks
+// back up instantly; wait longer and it needs the full hold again.
+const PINCH_STOP_ENTER_THRESHOLD_PX = 42;
+const PINCH_STOP_EXIT_THRESHOLD_PX = 58;
+// -------------------------------------------------------------------------
+
 const Webcam = {
   stream: null,
   videoEl: null,
@@ -353,6 +366,19 @@ function isIndexExtended(ratio, wasExtended) {
   return ratio >= (wasExtended ? INDEX_DRAW_EXIT_RATIO : INDEX_DRAW_ENTER_RATIO);
 }
 
+// Same distance-in-video-pixel-space approach as photobooth's capture
+// pinch: thumb tip (4) and index tip (8) coming within the enter/exit
+// threshold of each other, with hysteresis (see PINCH_STOP_*_THRESHOLD_PX
+// above) so it doesn't flicker right at the boundary.
+function isPinchingThumbIndex(landmarks, videoW, videoH, wasPinching) {
+  const thumb = landmarks[4];
+  const index = landmarks[8];
+  const dxPx = (thumb.x - index.x) * videoW;
+  const dyPx = (thumb.y - index.y) * videoH;
+  const distPx = Math.hypot(dxPx, dyPx);
+  return distPx <= (wasPinching ? PINCH_STOP_EXIT_THRESHOLD_PX : PINCH_STOP_ENTER_THRESHOLD_PX);
+}
+
 function formatGesture(gesture) {
   if (gesture === "open_palm") return "Open Palm (dragging)";
   return "None";
@@ -383,7 +409,13 @@ function updateGestureDebugPanel(leftInfo, rightInfo) {
     leftEl.textContent = "Left: not detected";
     leftEl.classList.remove("active");
   } else {
-    const label = leftInfo.drawing ? "Drawing" : leftInfo.holdProgress > 0 ? "Holding…" : "Idle";
+    const label = leftInfo.drawing
+      ? "Drawing"
+      : leftInfo.holdProgress > 0
+      ? "Holding…"
+      : leftInfo.pinching
+      ? "Paused (pinch)"
+      : "Idle";
     leftEl.textContent = `Left: ${label} — ix:${leftInfo.ratio.toFixed(2)}`;
     leftEl.classList.toggle("active", leftInfo.drawing);
   }
@@ -518,14 +550,24 @@ const GestureMemory = { Right: null };
 
 // Whether the left hand's index finger was counted as "extended" last
 // frame (see isIndexExtended's hysteresis above) — separate from whether
-// drawing has actually been *confirmed* yet (see DRAW_HOLD_MS). holdStartMs
-// is when the current continuous extended streak began, or null if not
-// currently extended; confirmed latches true once that streak has lasted
-// DRAW_HOLD_MS, so the hold only has to happen once per stroke, not be
-// re-satisfied every frame while already drawing. lastDrawEndMs is when a
-// *confirmed* stroke last stopped (curled finger, or hand out of frame) —
-// used to grant the DRAW_RESUME_GRACE_MS fast-resume window above.
-const DrawTriggerState = { leftExtended: false, holdStartMs: null, confirmed: false, lastDrawEndMs: null };
+// drawing has actually been *confirmed* yet (see DRAW_HOLD_MS). leftPinching
+// is the same kind of hysteresis state, but for the thumb+index pinch
+// pause (see isPinchingThumbIndex) — tracked independently so the two
+// gestures' own enter/exit thresholds don't interfere with each other.
+// holdStartMs is when the current continuous "eligible to draw" streak
+// (extended AND not pinching) began, or null if not currently eligible;
+// confirmed latches true once that streak has lasted DRAW_HOLD_MS, so the
+// hold only has to happen once per stroke, not be re-satisfied every frame
+// while already drawing. lastDrawEndMs is when a *confirmed* stroke last
+// stopped (curled finger, pinched, or hand out of frame) — used to grant
+// the DRAW_RESUME_GRACE_MS fast-resume window above.
+const DrawTriggerState = {
+  leftExtended: false,
+  leftPinching: false,
+  holdStartMs: null,
+  confirmed: false,
+  lastDrawEndMs: null,
+};
 
 // Maps a normalized point in the *video's own frame* to a mirrored pixel
 // position on the full-screen canvas, accounting for the object-fit: cover
@@ -740,21 +782,23 @@ function processRightHand(hand, videoW, videoH) {
 
 // Whenever the left hand's index finger counts as "extended" (see
 // isIndexExtended/INDEX_DRAW_*_RATIO above — independent of what the
-// other three fingers are doing) AND that pose has either been held
-// continuously for DRAW_HOLD_MS, or picked back up within
-// DRAW_RESUME_GRACE_MS of a stroke that just paused, appends the index
-// fingertip's current (smoothed) canvas position to the active stroke,
-// starting a new one (with the currently-selected color) if needed.
-// Extending the finger alone doesn't draw yet on a fresh start -- the
-// hold has to complete first, so a brief accidental straightening during
-// normal hand motion can't leave a stray mark; but pausing mid-drawing
-// (curl the finger back, reposition, extend again) and resuming quickly
-// skips that hold, so a deliberate "lift the pen" gesture stays snappy.
-// Otherwise — or if no left hand is detected — ends the current stroke, so
-// the next confirmed hold starts a fresh one. Returns { drawing, ratio,
-// holdProgress, tipCanvasPoint } (or null if no left hand was detected)
-// for the debug panel and the hold-progress ring; tipCanvasPoint is only
-// populated while holding (not yet drawing), for that ring to anchor on.
+// other three fingers are doing) AND the thumb and index tip are NOT
+// pinched together (see isPinchingThumbIndex) AND that combined pose has
+// either been held continuously for DRAW_HOLD_MS, or picked back up
+// within DRAW_RESUME_GRACE_MS of a stroke that just paused, appends the
+// index fingertip's current (smoothed) canvas position to the active
+// stroke, starting a new one (with the currently-selected color) if
+// needed. Extending the finger alone doesn't draw yet on a fresh start --
+// the hold has to complete first, so a brief accidental straightening
+// during normal hand motion can't leave a stray mark; but pausing
+// mid-drawing (curl the finger back, pinch thumb+index, or reposition)
+// and resuming quickly skips that hold, so a deliberate "lift the pen"
+// gesture stays snappy. Otherwise — or if no left hand is detected — ends
+// the current stroke, so the next confirmed hold starts a fresh one.
+// Returns { drawing, ratio, holdProgress, tipCanvasPoint, pinching } (or
+// null if no left hand was detected) for the debug panel and the
+// hold-progress ring; tipCanvasPoint is only populated while holding (not
+// yet drawing), for that ring to anchor on.
 function processLeftHand(hand, videoW, videoH, nowMs) {
   if (!hand) {
     // A confirmed stroke ending here (hand left frame) still starts the
@@ -762,14 +806,23 @@ function processLeftHand(hand, videoW, videoH, nowMs) {
     if (DrawTriggerState.confirmed) DrawTriggerState.lastDrawEndMs = nowMs;
     endCurrentStroke();
     DrawTriggerState.leftExtended = false;
+    DrawTriggerState.leftPinching = false;
     DrawTriggerState.holdStartMs = null;
     DrawTriggerState.confirmed = false;
     return null;
   }
 
   const ratio = indexExtendedRatio(hand.landmarks);
-  const extended = isIndexExtended(ratio, DrawTriggerState.leftExtended);
-  DrawTriggerState.leftExtended = extended;
+  const rawExtended = isIndexExtended(ratio, DrawTriggerState.leftExtended);
+  DrawTriggerState.leftExtended = rawExtended;
+
+  const pinching = isPinchingThumbIndex(hand.landmarks, videoW, videoH, DrawTriggerState.leftPinching);
+  DrawTriggerState.leftPinching = pinching;
+
+  // Pinching the thumb and index together is a second, more deliberate way
+  // to pause -- it overrides the extension ratio entirely, so even a
+  // fully-extended-looking finger stops drawing the instant it pinches.
+  const extended = rawExtended && !pinching;
 
   let drawing = false;
   let holdProgress = 0;
@@ -797,11 +850,11 @@ function processLeftHand(hand, videoW, videoH, nowMs) {
       }
     }
   } else {
-    // Any break -- finger folding back, or the hand leaving frame -- ends
-    // a confirmed stroke and starts the fast-resume grace window (see
-    // DRAW_RESUME_GRACE_MS); it has to be one continuous extension to
-    // stay in the SAME confirmed stroke, but a quick pause-and-resume
-    // still skips the hold on the way back in.
+    // Any break -- finger folding back, a thumb+index pinch, or the hand
+    // leaving frame -- ends a confirmed stroke and starts the fast-resume
+    // grace window (see DRAW_RESUME_GRACE_MS); it has to be one continuous
+    // extension (and no pinch) to stay in the SAME confirmed stroke, but a
+    // quick pause-and-resume still skips the hold on the way back in.
     if (DrawTriggerState.confirmed) DrawTriggerState.lastDrawEndMs = nowMs;
     DrawTriggerState.holdStartMs = null;
     DrawTriggerState.confirmed = false;
@@ -833,7 +886,7 @@ function processLeftHand(hand, videoW, videoH, nowMs) {
   } else {
     endCurrentStroke();
   }
-  return { drawing, ratio, holdProgress, tipCanvasPoint };
+  return { drawing, ratio, holdProgress, tipCanvasPoint, pinching };
 }
 
 // Logs to the console only when a hand's state changes (drawing on/off
@@ -874,7 +927,15 @@ function mainLoop(nowMs) {
   // frame's drag both show up in the same frame they're computed.
   const leftInfo = processLeftHand(leftHand, videoW, videoH, nowMs);
   const rightInfo = processRightHand(rightHand, videoW, videoH);
-  const leftLabel = !leftInfo ? "no hand detected" : leftInfo.drawing ? "drawing" : leftInfo.holdProgress > 0 ? "holding" : "idle";
+  const leftLabel = !leftInfo
+    ? "no hand detected"
+    : leftInfo.drawing
+    ? "drawing"
+    : leftInfo.holdProgress > 0
+    ? "holding"
+    : leftInfo.pinching
+    ? "paused (pinch)"
+    : "idle";
   logIfChanged("Left", "left", leftLabel, leftInfo ? `ix:${leftInfo.ratio.toFixed(2)}` : "");
   logIfChanged("Right", "right", rightInfo ? rightInfo.gesture : "no hand detected", rightInfo ? formatFingerStates(rightInfo.fingerStates) : "");
 
