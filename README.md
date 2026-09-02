@@ -16,10 +16,14 @@ drawing with an open right palm to drag it around.
   real 1-second hold — not just a single frame crossing the threshold —
   is what keeps the finger briefly straightening during normal hand
   motion from leaving an accidental mark. Curling the finger back (or the
-  hand leaving frame) ends that stroke immediately; extending it again
-  starts a fresh one-second hold before a new stroke begins, appended to
-  the same drawing. The neon hand skeleton stays visible the whole time,
-  drawing, holding, or idle.
+  hand leaving frame) pauses that stroke immediately — no delay needed to
+  stop. Re-extending it **within about 0.6 seconds** picks the pen back up
+  instantly, no hold required, so a quick reposition (pause, move your
+  hand, put it back down) stays snappy; waiting longer than that before
+  resuming falls back to the full one-second hold again. Either way a new
+  stroke starts appended to the same drawing, with no connecting line
+  drawn across the pause. The neon hand skeleton stays visible the whole
+  time, drawing, holding, or idle.
 - **Right hand, open palm** (no finger curled) — grabs and drags the
   entire existing drawing as a group, following the palm's frame-to-frame
   movement for as long as the palm stays open and moving. Letting go
@@ -63,7 +67,9 @@ fully implemented:
   actually appears — a fingertip progress ring shows the hold building up
   — so a brief, accidental extension can't leave a stray mark; letting go
   before the hold completes resets it, so the next attempt needs its own
-  full second, not a resumed one
+  full second, not a resumed one. Once a stroke has started, though,
+  pausing and picking it back up within ~0.6s skips the hold entirely —
+  otherwise even a quick "lift the pen to reposition" would feel sluggish
 - **Dragging (right hand)** still uses the fuller 5-finger open-palm
   classifier (every finger not curled), with per-finger hysteresis and
   loosened curled thresholds so it triggers reliably across different hand

@@ -131,6 +131,17 @@ const INDEX_DRAW_EXIT_RATIO = 1.0;
 // added together. Same idea as photobooth's pinch-and-hold capture.
 const DRAW_HOLD_MS = 1000;
 const DRAW_HOLD_PROGRESS_RADIUS = 16;
+
+// Pausing mid-drawing (curling the finger back briefly to reposition, or
+// the hand dipping out of frame for a moment) shouldn't cost a full fresh
+// hold to resume -- that would make even a quick "lift the pen, move,
+// put it back down" feel sluggish. So re-extending within this grace
+// window of the pause skips the hold entirely and resumes drawing right
+// away (a new, disconnected stroke -- no line jumps across the gap).
+// Only a pause longer than this falls back to requiring the full
+// DRAW_HOLD_MS again, which is where the "no accidental start" guarantee
+// actually matters.
+const DRAW_RESUME_GRACE_MS = 600;
 // -------------------------------------------------------------------------
 
 const Webcam = {
@@ -511,8 +522,10 @@ const GestureMemory = { Right: null };
 // is when the current continuous extended streak began, or null if not
 // currently extended; confirmed latches true once that streak has lasted
 // DRAW_HOLD_MS, so the hold only has to happen once per stroke, not be
-// re-satisfied every frame while already drawing.
-const DrawTriggerState = { leftExtended: false, holdStartMs: null, confirmed: false };
+// re-satisfied every frame while already drawing. lastDrawEndMs is when a
+// *confirmed* stroke last stopped (curled finger, or hand out of frame) —
+// used to grant the DRAW_RESUME_GRACE_MS fast-resume window above.
+const DrawTriggerState = { leftExtended: false, holdStartMs: null, confirmed: false, lastDrawEndMs: null };
 
 // Maps a normalized point in the *video's own frame* to a mirrored pixel
 // position on the full-screen canvas, accounting for the object-fit: cover
@@ -727,12 +740,16 @@ function processRightHand(hand, videoW, videoH) {
 
 // Whenever the left hand's index finger counts as "extended" (see
 // isIndexExtended/INDEX_DRAW_*_RATIO above — independent of what the
-// other three fingers are doing) AND that pose has been held continuously
-// for DRAW_HOLD_MS, appends the index fingertip's current (smoothed)
-// canvas position to the active stroke, starting a new one (with the
-// currently-selected color) if needed. Extending the finger alone doesn't
-// draw yet -- the hold has to complete first, so a brief accidental
-// straightening during normal hand motion can't leave a stray mark.
+// other three fingers are doing) AND that pose has either been held
+// continuously for DRAW_HOLD_MS, or picked back up within
+// DRAW_RESUME_GRACE_MS of a stroke that just paused, appends the index
+// fingertip's current (smoothed) canvas position to the active stroke,
+// starting a new one (with the currently-selected color) if needed.
+// Extending the finger alone doesn't draw yet on a fresh start -- the
+// hold has to complete first, so a brief accidental straightening during
+// normal hand motion can't leave a stray mark; but pausing mid-drawing
+// (curl the finger back, reposition, extend again) and resuming quickly
+// skips that hold, so a deliberate "lift the pen" gesture stays snappy.
 // Otherwise — or if no left hand is detected — ends the current stroke, so
 // the next confirmed hold starts a fresh one. Returns { drawing, ratio,
 // holdProgress, tipCanvasPoint } (or null if no left hand was detected)
@@ -740,6 +757,9 @@ function processRightHand(hand, videoW, videoH) {
 // populated while holding (not yet drawing), for that ring to anchor on.
 function processLeftHand(hand, videoW, videoH, nowMs) {
   if (!hand) {
+    // A confirmed stroke ending here (hand left frame) still starts the
+    // fast-resume grace window, same as curling the finger back below.
+    if (DrawTriggerState.confirmed) DrawTriggerState.lastDrawEndMs = nowMs;
     endCurrentStroke();
     DrawTriggerState.leftExtended = false;
     DrawTriggerState.holdStartMs = null;
@@ -756,7 +776,14 @@ function processLeftHand(hand, videoW, videoH, nowMs) {
   let tipCanvasPoint = null;
 
   if (extended) {
-    if (DrawTriggerState.holdStartMs === null) DrawTriggerState.holdStartMs = nowMs;
+    if (DrawTriggerState.holdStartMs === null) {
+      DrawTriggerState.holdStartMs = nowMs;
+      // Re-extending shortly after a confirmed stroke paused -- this
+      // reads as "lift the pen, reposition, put it back down", not a
+      // fresh deliberate start, so skip the hold and resume immediately.
+      const sincePause = DrawTriggerState.lastDrawEndMs === null ? Infinity : nowMs - DrawTriggerState.lastDrawEndMs;
+      if (sincePause <= DRAW_RESUME_GRACE_MS) DrawTriggerState.confirmed = true;
+    }
     if (DrawTriggerState.confirmed) {
       drawing = true;
     } else {
@@ -770,9 +797,12 @@ function processLeftHand(hand, videoW, videoH, nowMs) {
       }
     }
   } else {
-    // Any break -- finger folding back, or the hand leaving frame -- resets
-    // the hold; it has to be one continuous extension, not several short
-    // ones added together.
+    // Any break -- finger folding back, or the hand leaving frame -- ends
+    // a confirmed stroke and starts the fast-resume grace window (see
+    // DRAW_RESUME_GRACE_MS); it has to be one continuous extension to
+    // stay in the SAME confirmed stroke, but a quick pause-and-resume
+    // still skips the hold on the way back in.
+    if (DrawTriggerState.confirmed) DrawTriggerState.lastDrawEndMs = nowMs;
     DrawTriggerState.holdStartMs = null;
     DrawTriggerState.confirmed = false;
   }
