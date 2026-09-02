@@ -9,11 +9,17 @@ drawing with an open right palm to drag it around.
 
 - **Left hand, index finger extended** (fingertip farther from the palm
   center than its own base knuckle, regardless of what the other fingers
-  are doing) — the index fingertip leaves a persistent glowing neon trail
-  as it moves, like a light pen, in whatever color is currently selected.
-  Curling the finger back (or the hand leaving frame) ends that stroke;
-  extending it again starts a new one, appended to the same drawing. The
-  neon hand skeleton stays visible the whole time, drawing or not.
+  are doing) — hold that pose for a full second (a small progress ring
+  appears at the fingertip so you can see it registering) and the index
+  fingertip starts leaving a persistent glowing neon trail as it moves,
+  like a light pen, in whatever color is currently selected. Requiring a
+  real 1-second hold — not just a single frame crossing the threshold —
+  is what keeps the finger briefly straightening during normal hand
+  motion from leaving an accidental mark. Curling the finger back (or the
+  hand leaving frame) ends that stroke immediately; extending it again
+  starts a fresh one-second hold before a new stroke begins, appended to
+  the same drawing. The neon hand skeleton stays visible the whole time,
+  drawing, holding, or idle.
 - **Right hand, open palm** (no finger curled) — grabs and drags the
   entire existing drawing as a group, following the palm's frame-to-frame
   movement for as long as the palm stays open and moving. Letting go
@@ -52,7 +58,12 @@ fully implemented:
   center than its own base knuckle by some margin, regardless of the other
   three fingers — faster and more forgiving than requiring a tight
   fist-plus-point pose. It has its own hysteresis (separate start/stop
-  ratios) so it doesn't flicker on/off right at the boundary
+  ratios) so it doesn't flicker on/off right at the boundary. On top of
+  that, the pose has to be held continuously for a full second before ink
+  actually appears — a fingertip progress ring shows the hold building up
+  — so a brief, accidental extension can't leave a stray mark; letting go
+  before the hold completes resets it, so the next attempt needs its own
+  full second, not a resumed one
 - **Dragging (right hand)** still uses the fuller 5-finger open-palm
   classifier (every finger not curled), with per-finger hysteresis and
   loosened curled thresholds so it triggers reliably across different hand

@@ -120,6 +120,17 @@ const PALM_CENTER_LANDMARKS = [0, 5, 9, 13, 17]; // wrist + the four finger MCPs
 // drawing from flickering on/off right at the boundary.
 const INDEX_DRAW_ENTER_RATIO = 1.2;
 const INDEX_DRAW_EXIT_RATIO = 1.0;
+
+// The index finger has to stay continuously extended for this long before
+// ink actually appears -- a single frame crossing the enter ratio isn't
+// enough to tell a deliberate "start drawing" pose apart from the finger
+// briefly straightening out during normal hand motion. While waiting, a
+// small progress ring at the fingertip (see drawHoldProgress) shows the
+// hold registering; breaking the pose before it completes resets the
+// timer, so it has to be one continuous hold, not several short ones
+// added together. Same idea as photobooth's pinch-and-hold capture.
+const DRAW_HOLD_MS = 1000;
+const DRAW_HOLD_PROGRESS_RADIUS = 16;
 // -------------------------------------------------------------------------
 
 const Webcam = {
@@ -361,7 +372,8 @@ function updateGestureDebugPanel(leftInfo, rightInfo) {
     leftEl.textContent = "Left: not detected";
     leftEl.classList.remove("active");
   } else {
-    leftEl.textContent = `Left: ${leftInfo.drawing ? "Drawing" : "Idle"} — ix:${leftInfo.ratio.toFixed(2)}`;
+    const label = leftInfo.drawing ? "Drawing" : leftInfo.holdProgress > 0 ? "Holding…" : "Idle";
+    leftEl.textContent = `Left: ${label} — ix:${leftInfo.ratio.toFixed(2)}`;
     leftEl.classList.toggle("active", leftInfo.drawing);
   }
 
@@ -493,9 +505,14 @@ function widthForSpeed(speedPxPerMs) {
 // in DrawTriggerState below.)
 const GestureMemory = { Right: null };
 
-// Whether the left hand's index finger was counted as "extended" (i.e.
-// drawing) last frame — see isIndexExtended's hysteresis above.
-const DrawTriggerState = { leftExtended: false };
+// Whether the left hand's index finger was counted as "extended" last
+// frame (see isIndexExtended's hysteresis above) — separate from whether
+// drawing has actually been *confirmed* yet (see DRAW_HOLD_MS). holdStartMs
+// is when the current continuous extended streak began, or null if not
+// currently extended; confirmed latches true once that streak has lasted
+// DRAW_HOLD_MS, so the hold only has to happen once per stroke, not be
+// re-satisfied every frame while already drawing.
+const DrawTriggerState = { leftExtended: false, holdStartMs: null, confirmed: false };
 
 // Maps a normalized point in the *video's own frame* to a mirrored pixel
 // position on the full-screen canvas, accounting for the object-fit: cover
@@ -578,6 +595,32 @@ function drawHandSkeleton(landmarks, videoW, videoH) {
     ctx.arc(p.x, p.y, JOINT_RADIUS, 0, Math.PI * 2);
     ctx.fill();
   }
+  ctx.restore();
+}
+
+// Small radial progress ring at the index fingertip while the draw-hold
+// (see DRAW_HOLD_MS) is in progress but not yet confirmed — feedback that
+// the pose is registering and roughly how much longer it needs to be
+// held, in the currently-selected trail color so it visually previews
+// what's about to start drawing.
+function drawHoldProgress(canvasPoint, progress, color) {
+  const ctx = Canvas.ctx;
+  ctx.save();
+  ctx.translate(canvasPoint.x, canvasPoint.y);
+
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(0, 0, DRAW_HOLD_PROGRESS_RADIUS, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 3;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.arc(0, 0, DRAW_HOLD_PROGRESS_RADIUS, -Math.PI / 2, -Math.PI / 2 + clamp(progress, 0, 1) * Math.PI * 2);
+  ctx.stroke();
+
   ctx.restore();
 }
 
@@ -684,22 +727,55 @@ function processRightHand(hand, videoW, videoH) {
 
 // Whenever the left hand's index finger counts as "extended" (see
 // isIndexExtended/INDEX_DRAW_*_RATIO above — independent of what the
-// other three fingers are doing), appends the index fingertip's current
-// (smoothed) canvas position to the active stroke, starting a new one
-// (with the currently-selected color) if needed. Otherwise — or if no
-// left hand is detected — ends the current stroke, so the next extended
-// pose starts a fresh one. Returns { drawing, ratio } (or null if no left
-// hand was detected) for the debug panel.
+// other three fingers are doing) AND that pose has been held continuously
+// for DRAW_HOLD_MS, appends the index fingertip's current (smoothed)
+// canvas position to the active stroke, starting a new one (with the
+// currently-selected color) if needed. Extending the finger alone doesn't
+// draw yet -- the hold has to complete first, so a brief accidental
+// straightening during normal hand motion can't leave a stray mark.
+// Otherwise — or if no left hand is detected — ends the current stroke, so
+// the next confirmed hold starts a fresh one. Returns { drawing, ratio,
+// holdProgress, tipCanvasPoint } (or null if no left hand was detected)
+// for the debug panel and the hold-progress ring; tipCanvasPoint is only
+// populated while holding (not yet drawing), for that ring to anchor on.
 function processLeftHand(hand, videoW, videoH, nowMs) {
   if (!hand) {
     endCurrentStroke();
     DrawTriggerState.leftExtended = false;
+    DrawTriggerState.holdStartMs = null;
+    DrawTriggerState.confirmed = false;
     return null;
   }
 
   const ratio = indexExtendedRatio(hand.landmarks);
-  const drawing = isIndexExtended(ratio, DrawTriggerState.leftExtended);
-  DrawTriggerState.leftExtended = drawing;
+  const extended = isIndexExtended(ratio, DrawTriggerState.leftExtended);
+  DrawTriggerState.leftExtended = extended;
+
+  let drawing = false;
+  let holdProgress = 0;
+  let tipCanvasPoint = null;
+
+  if (extended) {
+    if (DrawTriggerState.holdStartMs === null) DrawTriggerState.holdStartMs = nowMs;
+    if (DrawTriggerState.confirmed) {
+      drawing = true;
+    } else {
+      const heldMs = nowMs - DrawTriggerState.holdStartMs;
+      if (heldMs >= DRAW_HOLD_MS) {
+        DrawTriggerState.confirmed = true;
+        drawing = true;
+      } else {
+        holdProgress = heldMs / DRAW_HOLD_MS;
+        tipCanvasPoint = mapVideoToCanvas(hand.landmarks[8].x, hand.landmarks[8].y, videoW, videoH, Canvas.width, Canvas.height);
+      }
+    }
+  } else {
+    // Any break -- finger folding back, or the hand leaving frame -- resets
+    // the hold; it has to be one continuous extension, not several short
+    // ones added together.
+    DrawTriggerState.holdStartMs = null;
+    DrawTriggerState.confirmed = false;
+  }
 
   if (drawing) {
     const rawTip = mapVideoToCanvas(hand.landmarks[8].x, hand.landmarks[8].y, videoW, videoH, Canvas.width, Canvas.height);
@@ -727,7 +803,7 @@ function processLeftHand(hand, videoW, videoH, nowMs) {
   } else {
     endCurrentStroke();
   }
-  return { drawing, ratio };
+  return { drawing, ratio, holdProgress, tipCanvasPoint };
 }
 
 // Logs to the console only when a hand's state changes (drawing on/off
@@ -768,7 +844,8 @@ function mainLoop(nowMs) {
   // frame's drag both show up in the same frame they're computed.
   const leftInfo = processLeftHand(leftHand, videoW, videoH, nowMs);
   const rightInfo = processRightHand(rightHand, videoW, videoH);
-  logIfChanged("Left", "left", leftInfo ? (leftInfo.drawing ? "drawing" : "idle") : "no hand detected", leftInfo ? `ix:${leftInfo.ratio.toFixed(2)}` : "");
+  const leftLabel = !leftInfo ? "no hand detected" : leftInfo.drawing ? "drawing" : leftInfo.holdProgress > 0 ? "holding" : "idle";
+  logIfChanged("Left", "left", leftLabel, leftInfo ? `ix:${leftInfo.ratio.toFixed(2)}` : "");
   logIfChanged("Right", "right", rightInfo ? rightInfo.gesture : "no hand detected", rightInfo ? formatFingerStates(rightInfo.fingerStates) : "");
 
   // Drawn strokes render first, the live skeleton on top, so the hand
@@ -776,6 +853,12 @@ function mainLoop(nowMs) {
   drawAllStrokes(nowMs);
   for (const hand of hands) {
     drawHandSkeleton(hand.landmarks, videoW, videoH);
+  }
+
+  // On top of everything -- the hold-confirm ring, while the index finger
+  // is extended but hasn't been held long enough yet to actually draw.
+  if (leftInfo && leftInfo.tipCanvasPoint) {
+    drawHoldProgress(leftInfo.tipCanvasPoint, leftInfo.holdProgress, ColorPicker.current.glow);
   }
 
   updateGestureDebugPanel(leftInfo, rightInfo);
